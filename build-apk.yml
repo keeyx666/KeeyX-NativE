@@ -1,0 +1,77 @@
+name: Build APK
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versi aplikasi (contoh: 1.0)"
+        required: true
+        type: string
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak proyek.zip (semua file proyek ada di dalam zip)
+        run: |
+          test -f proyek.zip || { echo "::error::proyek.zip tidak ditemukan di akar repo"; ls -la; exit 1; }
+          rm -rf _proyek && mkdir _proyek
+          unzip -oq proyek.zip -d _proyek
+          # settings.gradle bisa ada di akar zip atau di dalam satu folder: cari yang paling dangkal
+          SG=$(find _proyek -type f -name settings.gradle -not -path '*/__MACOSX/*' | awk -F/ '{print NF" "$0}' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -z "$SG" ]; then
+            echo "::error::settings.gradle tidak ada di dalam proyek.zip. Isi zip:"
+            unzip -l proyek.zip
+            exit 1
+          fi
+          SRC=$(dirname "$SG")
+          echo "Folder proyek di dalam zip: $SRC"
+          cp -a "$SRC"/. .
+          rm -rf _proyek
+          MISS=0
+          for f in settings.gradle build.gradle app/build.gradle app/src/main/AndroidManifest.xml; do
+            if [ ! -f "$f" ]; then echo "::error::File wajib tidak ada di proyek.zip: $f"; MISS=1; fi
+          done
+          [ "$MISS" = 0 ] || exit 1
+          ls -la
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Siapkan Android SDK (sudah bawaan runner GitHub)
+        run: |
+          SM=$(ls $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | tail -1)
+          yes | $SM --licenses > /dev/null || true
+          $SM "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Pakai versi yang diketik manual
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          V="${INPUT_VERSION#[vV]}"
+          if ! [[ "$V" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::Versi harus berupa angka dan titik, contoh 1.0"
+            exit 1
+          fi
+          echo "APP_VERSION=$V" >> "$GITHUB_ENV"
+      - name: Set versionCode dan versionName
+        run: |
+          F=app/build.gradle
+          VCODE=$(date +%s)
+          sed -i -E "s/versionCode [0-9]+/versionCode $VCODE/" $F
+          sed -i -E "s/versionName '[^']*'/versionName '$APP_VERSION'/" $F
+          grep -n -E "versionCode|versionName" $F
+      - name: Pakai keystore tetap kalau ada (supaya APK bisa menimpa versi lama)
+        run: |
+          if [ -f debug.keystore ]; then
+            mkdir -p ~/.android
+            cp debug.keystore ~/.android/debug.keystore
+            echo "Pakai debug.keystore dari proyek"
+          else
+            echo "debug.keystore tidak ada, pakai keystore otomatis"
+          fi
+      - name: Build APK
+        run: gradle --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeeyX-Native-apk-v${{ env.APP_VERSION }}
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
