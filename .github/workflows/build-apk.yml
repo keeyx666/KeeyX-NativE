@@ -11,37 +11,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Ekstrak proyek.zip (semua file proyek ada di dalam zip)
+      - name: Ekstrak KeeyX.zip (semua file proyek ada di dalam zip)
         run: |
-          test -f proyek.zip || { echo "::error::proyek.zip tidak ditemukan di akar repo"; ls -la; exit 1; }
+          test -f KeeyX.zip || { echo "::error::KeeyX.zip tidak ditemukan di akar repo"; ls -la; exit 1; }
           rm -rf _proyek && mkdir _proyek
-          unzip -oq proyek.zip -d _proyek
-          # settings.gradle bisa ada di akar zip atau di dalam satu folder: cari yang paling dangkal
-          SG=$(find _proyek -type f -name settings.gradle -not -path '*/__MACOSX/*' | awk -F/ '{print NF" "$0}' | sort -n | head -1 | cut -d' ' -f2-)
-          if [ -z "$SG" ]; then
-            echo "::error::settings.gradle tidak ada di dalam proyek.zip. Isi zip:"
-            unzip -l proyek.zip
+          unzip -oq KeeyX.zip -d _proyek
+          # index.html bisa ada di akar zip atau di dalam satu folder (mis. kalau zip dibuat dari folder): cari yang paling dangkal
+          IDX=$(find _proyek -type f -name index.html -not -path '*/node_modules/*' -not -path '*/__MACOSX/*' | awk -F/ '{print NF" "$0}' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -z "$IDX" ]; then
+            echo "::error::index.html tidak ada di dalam KeeyX.zip. Isi zip:"
+            unzip -l KeeyX.zip
             exit 1
           fi
-          SRC=$(dirname "$SG")
+          SRC=$(dirname "$IDX")
           echo "Folder proyek di dalam zip: $SRC"
           cp -a "$SRC"/. .
           rm -rf _proyek
           MISS=0
-          for f in settings.gradle build.gradle app/build.gradle app/src/main/AndroidManifest.xml; do
-            if [ ! -f "$f" ]; then echo "::error::File wajib tidak ada di proyek.zip: $f"; MISS=1; fi
+          for f in index.html icon-only.png icon-foreground.png icon-background.png split-logos.py patch-volume.py MusicService.java NativePlayer.java VolumeService.java VolumeBridge.java debug.keystore package.json capacitor.config.json; do
+            if [ ! -f "$f" ]; then echo "::error::File wajib tidak ada di KeeyX.zip: $f"; MISS=1; fi
           done
           [ "$MISS" = 0 ] || exit 1
           ls -la
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
-      - name: Siapkan Android SDK (sudah bawaan runner GitHub)
-        run: |
-          SM=$(ls $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | tail -1)
-          yes | $SM --licenses > /dev/null || true
-          $SM "platforms;android-35" "build-tools;35.0.0"
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.9' }
       - name: Pakai versi yang diketik manual
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -52,26 +47,1811 @@ jobs:
             exit 1
           fi
           echo "APP_VERSION=$V" >> "$GITHUB_ENV"
+      - name: Prepare folders
+        run: |
+          mkdir -p www assets
+          cp index.html www/index.html
+          cp icon-only.png icon-foreground.png icon-background.png assets/
+      - name: Isi versi ke tampilan editor (www/index.html)
+        run: |
+          sed -i "s/__APP_VERSION__/${APP_VERSION}/g" www/index.html
+      - name: Pisahkan logo klub dari HTML (buka aplikasi lebih cepat, RAM lebih hemat)
+        run: python3 split-logos.py www
+      - name: Seekbar musik - isi warna ikut posisi lagu (popup melayang dan di dalam app)
+        run: |
+          python3 - <<'PY'
+          p = "www/index.html"
+          s = open(p, encoding="utf-8").read()
+
+          def rep(a, b, must):
+              global s
+              n = s.count(a)
+              if n != 1:
+                  if must:
+                      raise SystemExit("Bagian tidak ditemukan (" + str(n) + "x): " + a[:60])
+                  print("dilewati:", a[:60])
+                  return
+              s = s.replace(a, b, 1)
+
+          # popup musik (jendela melayang): isi warna seekbar ikut posisi lagu
+          rep("let lastC=0,lastT=0;function ovTime(c,t){",
+              "function seekFill(e){try{var mx=+e.max||1,v=(+e.value/mx)*100;e.style.setProperty('--v',Math.max(0,Math.min(100,v))+'%')}catch(x){}}\nlet lastC=0,lastT=0;function ovTime(c,t){", True)
+          rep("s.value=c;$('muCur').textContent=clock(c)}", "s.value=c;seekFill(s);$('muCur').textContent=clock(c)}", True)
+          rep("s.value=v;$('muCur').textContent=clock(v)}", "s.value=v;seekFill(s);$('muCur').textContent=clock(v)}", True)
+          rep("e.value=v;seeking=true;moved=true;document.getElementById('muCur')", "e.value=v;seekFill(e);seeking=true;moved=true;document.getElementById('muCur')", False)
+          rep("if(e.target.id==='muSeek'){seeking=true;moved=true;", "if(e.target.id==='muSeek'){seekFill(e.target);seeking=true;moved=true;", False)
+          # di dalam app
+          rep("$m('muSeek').max=d||1;$m('muSeek').value=c;",
+              "$m('muSeek').max=d||1;$m('muSeek').value=c;$m('muSeek').style.setProperty('--v',(d>0?Math.max(0,Math.min(100,c/d*100)):0)+'%');", False)
+
+          css = "#muPanel #muSeek{background:linear-gradient(90deg,var(--ac2,#2f6fd6),var(--ac,#5aa2ff)) left center/var(--v,0%) 6px no-repeat,linear-gradient(rgba(255,255,255,.18),rgba(255,255,255,.18)) left center/100% 6px no-repeat!important}"
+          tag = '<style id="seekFx">' + css + '</style>'
+          i = s.rfind('</body>')
+          s = (s[:i] + tag + s[i:]) if i >= 0 else (s + tag)
+          open(p, "w", encoding="utf-8").write(s)
+          assert 'id="seekFx"' in s
+          PY
+      - name: Warna bar navigasi bawah ikut warna UI app
+        run: |
+          python3 - <<'PY'
+          p = "www/index.html"
+          s = open(p, encoding="utf-8").read()
+          js = r'''(function(){
+            var last='',sig='',t=0,cv=null;
+            function rgb(c){try{cv=cv||document.createElement('canvas').getContext('2d',{willReadFrequently:true});cv.canvas.width=cv.canvas.height=1;cv.clearRect(0,0,1,1);cv.fillStyle='#000';cv.fillStyle=c;cv.fillRect(0,0,1,1);var d=cv.getImageData(0,0,1,1).data;return[d[0],d[1],d[2]]}catch(e){return null}}
+            function hex(a){return'#'+a.map(function(v){return(v<16?'0':'')+v.toString(16)}).join('')}
+            function signature(){var R=document.documentElement,N=document.getElementById('tabs'),S=R.style;return S.getPropertyValue('--bar')+'|'+S.getPropertyValue('--bg')+'|'+S.getPropertyValue('--bg2')+'|'+S.getPropertyValue('--bg2-o')+'|'+(R.classList.contains('glass')?1:0)+'|'+(N&&!N.hidden?1:0)}
+            function pick(){
+              var R=document.documentElement,cs=getComputedStyle(R),N=document.getElementById('tabs'),c;
+              if(N&&!N.hidden){c=cs.getPropertyValue('--bg2-o').trim()||cs.getPropertyValue('--bg2').trim()||cs.getPropertyValue('--bar').trim()} /* warna yang tampil di menu bawah = lapisan solid --bg2-o, bukan --bar */
+              else if(R.classList.contains('glass')){return'#00000000'}
+              else{c=cs.getPropertyValue('--bg').trim()}
+              var a=rgb(c||'#0b1020');return a?hex(a):'#0b1020'
+            }
+            function send(force){t=0;try{if(!window.AndroidSave||!window.AndroidSave.navBar)return;var g=signature();if(force!==true&&g===sig)return;sig=g;var h=pick();if(h!==last){last=h;window.AndroidSave.navBar(h)}}catch(e){}}
+            function schedule(){if(!t)t=setTimeout(send,200)}
+            function init(){
+              try{new MutationObserver(schedule).observe(document.documentElement,{attributes:true,attributeFilter:['style','class']})}catch(e){}
+              var N=document.getElementById('tabs');
+              if(N)try{new MutationObserver(schedule).observe(N,{attributes:true,attributeFilter:['hidden']})}catch(e){}
+              document.addEventListener('visibilitychange',function(){last='';sig='';schedule()});
+              window.addEventListener('resize',function(){last='';sig='';schedule()});
+              schedule();setTimeout(function(){send(true)},1000);setTimeout(function(){send(true)},3000);
+            }
+            if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
+          })();'''
+          tag = '<script id="navSync">' + js + '</script>'
+          i = s.rfind('</body>')
+          s = (s[:i] + tag + s[i:]) if i >= 0 else (s + tag)
+          open(p, "w", encoding="utf-8").write(s)
+          assert 'id="navSync"' in s
+          PY
+      - run: npm install
+      - run: npx cap add android
+      - name: Minimal Android 8 (API 26)
+        run: |
+          F=android/variables.gradle
+          sed -i -E "s/minSdkVersion *= *[0-9]+/minSdkVersion = 26/" $F
+          grep -n "minSdkVersion" $F
+          grep -q "minSdkVersion = 26" $F
+      - name: Patch MainActivity (antrean musik tahan macet FIX11)
+        run: |
+          mkdir -p android/app/src/main/java/com/x/keeyx
+          cat > android/app/src/main/java/com/x/keeyx/MainActivity.java <<'JAVA'
+          package com.x.keeyx;
+
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import android.widget.Toast;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import android.view.View;
+          import androidx.activity.OnBackPressedCallback;
+          import androidx.activity.BackEventCompat;
+          import com.getcapacitor.BridgeActivity;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+          import java.io.FileInputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.security.MessageDigest;
+          import java.util.HashMap;
+          import java.util.Map;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebView;
+          import com.getcapacitor.Bridge;
+          import com.getcapacitor.BridgeWebViewClient;
+
+          public class MainActivity extends BridgeActivity {
+
+          private static class ImgCacheClient extends BridgeWebViewClient {
+            private final File dir;
+            ImgCacheClient(Bridge bridge, File dir) {
+              super(bridge);
+              this.dir = dir;
+              dir.mkdirs();
+              new Thread(new Runnable() {
+                public void run() { trim(); }
+              }).start();
+            }
+
+            // Batasi cache ~120 MB: hapus berkas terlama dulu
+            private void trim() {
+              try {
+                File[] fs = dir.listFiles();
+                if (fs == null) return;
+                long total = 0;
+                for (File f : fs) total += f.length();
+                final long cap = 120L * 1024 * 1024;
+                if (total <= cap) return;
+                java.util.Arrays.sort(fs, new java.util.Comparator<File>() {
+                  public int compare(File a, File b) { return Long.compare(a.lastModified(), b.lastModified()); }
+                });
+                for (File f : fs) {
+                  if (total <= cap * 3 / 4) break;
+                  long n = f.length();
+                  if (f.delete()) total -= n;
+                }
+              } catch (Throwable t) {}
+            }
+
+            // Proses tampilan (WebView) dimatikan sistem saat aplikasi di latar belakang: jangan ikut tertutup,
+            // buat ulang layar dengan rapi. Halaman lalu memulihkan save terakhir dari penyimpanan HP.
+            private static long goneAt = 0;
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+              try { super.onRenderProcessGone(view, detail); } catch (Throwable t) {}
+              final MainActivity a = current;
+              long now = android.os.SystemClock.elapsedRealtime();
+              if (a == null || now - goneAt < 5000) return true; // cegah putaran buat-ulang berulang
+              goneAt = now;
+              a.runOnUiThread(new Runnable() {
+                public void run() { try { a.recreate(); } catch (Throwable t) {} }
+              });
+              return true;
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+              try {
+                String host = req.getUrl().getHost(), path = req.getUrl().getPath();
+                if (host != null && path != null && "GET".equals(req.getMethod())
+                    && host.endsWith("pesdb.net") && path.contains("/assets/img/")) {
+                  WebResourceResponse r = cached(req, path);
+                  if (r != null) return r;
+                }
+              } catch (Throwable t) {}
+              return super.shouldInterceptRequest(view, req);
+            }
+
+            private WebResourceResponse cached(WebResourceRequest req, String path) throws Exception {
+              byte[] d = MessageDigest.getInstance("MD5").digest(req.getUrl().toString().getBytes());
+              StringBuilder sb = new StringBuilder();
+              for (byte b : d) sb.append(String.format("%02x", b));
+              String key = sb.toString();
+              File f = new File(dir, key);
+              if (!(f.exists() && f.length() > 300)) {
+                HttpURLConnection c = (HttpURLConnection) new URL(req.getUrl().toString()).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(15000);
+                String ua = req.getRequestHeaders().get("User-Agent");
+                if (ua != null) c.setRequestProperty("User-Agent", ua);
+                if (c.getResponseCode() != 200) return null;
+                File tmp = new File(dir, key + ".tmp");
+                InputStream in = c.getInputStream();
+                OutputStream out = new FileOutputStream(tmp);
+                try {
+                  byte[] buf = new byte[8192];
+                  int n;
+                  while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                } finally {
+                  out.close();
+                  in.close();
+                }
+                if (!(tmp.length() > 300 && tmp.renameTo(f))) { tmp.delete(); return null; }
+              }
+              String p = path.toLowerCase();
+              String mime = p.endsWith(".png") ? "image/png" : p.endsWith(".webp") ? "image/webp" : "image/jpeg";
+              Map<String, String> h = new HashMap<String, String>();
+              h.put("Access-Control-Allow-Origin", "*");
+              h.put("Cache-Control", "max-age=31536000");
+              return new WebResourceResponse(mime, null, 200, "OK", h, new FileInputStream(f));
+            }
+          }
+
+            private static volatile MainActivity current;
+            private static int webX, webY;
+            private static float webScale;
+            private static final class PendingMusicCommand {
+              final long id;
+              final String value;
+              PendingMusicCommand(long id, String value) { this.id = id; this.value = value; }
+            }
+            private static final java.util.ArrayDeque<PendingMusicCommand> pendingMusicCommands = new java.util.ArrayDeque<>();
+            private static boolean drainingMusicCommands;
+            private static long nextMusicCommandId = 1L;
+            private static long activeDrainToken = 0L;
+
+            // Musik diputar oleh pemutar native (NativePlayer.java)
+            private NativePlayer np;
+            private final android.os.Handler uiH = new android.os.Handler(android.os.Looper.getMainLooper());
+
+            // Piringan melayang digeser: pindahkan juga tombol di editor
+            static void moved(int screenX, int screenY) {
+              if (webScale <= 0) return;
+              command("pos:" + (screenX - webX) / webScale + ":" + (screenY - webY) / webScale);
+            }
+
+            // Semua perintah popup/media-session melewati antrean.
+            // ID perintah mencegah aksi terulang jika callback WebView terlambat.
+            static void command(final String cmd) {
+              if (cmd == null || cmd.length() == 0) return;
+              synchronized (pendingMusicCommands) {
+                if (pendingMusicCommands.size() >= 64) pendingMusicCommands.removeFirst();
+                pendingMusicCommands.addLast(new PendingMusicCommand(nextMusicCommandId++, cmd));
+              }
+              drainMusicCommands();
+            }
+
+            private static void releaseDrain(long token, MainActivity a, long delay) {
+              boolean retry = false;
+              synchronized (pendingMusicCommands) {
+                if (activeDrainToken == token && drainingMusicCommands) {
+                  drainingMusicCommands = false;
+                  retry = true;
+                }
+              }
+              if (retry && a != null) a.uiH.postDelayed(MainActivity::drainMusicCommands, delay);
+            }
+
+            private static void drainMusicCommands() {
+              final MainActivity a = current;
+              if (a == null) return;
+              final long token;
+              final PendingMusicCommand item;
+              synchronized (pendingMusicCommands) {
+                if (drainingMusicCommands || pendingMusicCommands.isEmpty()) return;
+                drainingMusicCommands = true;
+                token = ++activeDrainToken;
+                item = pendingMusicCommands.peekFirst();
+              }
+              a.runOnUiThread(() -> {
+                final android.webkit.WebView w;
+                try { w = a.getBridge() == null ? null : a.getBridge().getWebView(); }
+                catch (Throwable t) { releaseDrain(token, a, 500); return; }
+                if (w == null) { releaseDrain(token, a, 500); return; }
+                if (MusicService.background) { // tombol popup ditekan: bangunkan halaman dulu
+                  try { w.onResume(); w.resumeTimers(); w.dispatchWindowVisibilityChanged(android.view.View.VISIBLE); } catch (Throwable t) {}
+                }
+                try {
+                  String js = "(function(){if(typeof window.__muCmd!=='function')return 'WAIT';"
+                      + "var r=window.__muCmd(" + org.json.JSONObject.quote(item.value) + "," + item.id + ");"
+                      + "return r===false?'DUP':'OK'})()";
+                  w.evaluateJavascript(js, result -> {
+                    boolean sent = "\"OK\"".equals(result) || "\"DUP\"".equals(result);
+                    synchronized (pendingMusicCommands) {
+                      if (activeDrainToken != token || !drainingMusicCommands) return;
+                      if (sent && !pendingMusicCommands.isEmpty()
+                          && pendingMusicCommands.peekFirst().id == item.id) {
+                        pendingMusicCommands.removeFirst();
+                      }
+                      drainingMusicCommands = false;
+                    }
+                    if (sent) drainMusicCommands();
+                    else a.uiH.postDelayed(MainActivity::drainMusicCommands, 350);
+                  });
+                  // Renderer macet: buka kunci antrean jika callback tidak pernah kembali.
+                  a.uiH.postDelayed(() -> releaseDrain(token, a, 500), 2500);
+                } catch (Throwable t) {
+                  releaseDrain(token, a, 500);
+                }
+              });
+            }
+
+            // Izin "tampil di atas aplikasi lain" wajib agar tombol musik muncul di luar aplikasi.
+            // Dulu hanya ditanya sekali seumur install, jadi yang pernah menolak/menutup dialog tidak pernah melihat tombolnya.
+            // Sekarang ditanya lagi tiap aplikasi dijalankan (selama izin belum aktif dan musik diputar).
+            private static boolean askedOverlayRun;
+            private boolean overlayOk() {
+              return Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(this);
+            }
+            private void askOverlay() {
+              android.content.SharedPreferences prefs = getSharedPreferences("music", MODE_PRIVATE);
+              if (overlayOk() || askedOverlayRun) {
+                askNotif();
+                return;
+              }
+              askedOverlayRun = true;
+              prefs.edit().putBoolean("asked", true).apply();
+              new android.app.AlertDialog.Builder(this)
+                  .setTitle(MusicService.en ? "Floating music button" : "Tombol musik melayang")
+                  .setMessage(MusicService.en ? "Allow display over other apps so you can control music from anywhere." : "Izinkan tampil di atas aplikasi lain agar musik bisa dikontrol dari mana saja.")
+                  .setPositiveButton(MusicService.en ? "Allow" : "Izinkan", (d, w) -> {
+                    try {
+                      startActivity(new android.content.Intent(
+                          android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:" + getPackageName())));
+                    } catch (Exception e) {}
+                  })
+                  .setNegativeButton(MusicService.en ? "Later" : "Nanti", null)
+                  .setOnDismissListener(d -> askNotif())
+                  .show();
+            }
+
+            // Notifikasi layanan hanya bisa dimatikan oleh pengguna, jadi antar ke saklarnya (sekali saja)
+            private void askNotif() {
+              if (Build.VERSION.SDK_INT < 26) return;
+              android.content.SharedPreferences prefs = getSharedPreferences("music", MODE_PRIVATE);
+              if (prefs.getBoolean("askedNotif", false)) return;
+              MusicService.createChannel(this);
+              prefs.edit().putBoolean("askedNotif", true).apply();
+              new android.app.AlertDialog.Builder(this)
+                  .setTitle(MusicService.en ? "Hide notification" : "Hilangkan notifikasi")
+                  .setMessage(MusicService.en ? "Turn off the Music notification switch on the next screen. Music keeps playing." : "Matikan saklar notifikasi Musik di halaman berikutnya. Musik tetap diputar.")
+                  .setPositiveButton(MusicService.en ? "Open" : "Buka", (d, w) -> {
+                    try {
+                      startActivity(new android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                          .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())
+                          .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, "music"));
+                    } catch (Exception e) {}
+                  })
+                  .setNegativeButton(MusicService.en ? "Later" : "Nanti", null)
+                  .show();
+            }
+
+            private class Music {
+              @JavascriptInterface
+              public void state(final boolean playing) {
+                runOnUiThread(() -> {
+                  try {
+                    MusicService.playing = playing;
+                    if (MusicService.instance != null) {
+                      MusicService.instance.refresh();
+                    } else if (playing) {
+                      androidx.core.content.ContextCompat.startForegroundService(MainActivity.this,
+                          new android.content.Intent(MainActivity.this, MusicService.class));
+                      askOverlay();
+                    }
+                  } catch (Throwable t) {}
+                });
+              }
+
+              @JavascriptInterface
+              public void stop() {
+                runOnUiThread(() -> {
+                  np.stop();
+                  stopService(new android.content.Intent(MainActivity.this, MusicService.class));
+                });
+              }
+
+              // ---- pemutar native ----
+              @JavascriptInterface public boolean npHas(String k, double size) { return np.has(k, (long) size); }
+              @JavascriptInterface public boolean npWrite(String k, int id, String b64, boolean first) { return np.write(k, id, b64, first); }
+              @JavascriptInterface public boolean npDone(String k, int id) { return np.done(k, id); }
+              @JavascriptInterface public boolean npCopy(String k, String path, double size) { return np.copy(k, path, (long) size); }
+              @JavascriptInterface public void npOpen(int id, String k) { np.open(id, k); }
+              @JavascriptInterface public void npPlay(int id) { np.play(id); }
+              @JavascriptInterface public void npPause(int id) { np.pause(id); }
+              @JavascriptInterface public void npSeek(int id, int ms) { np.seek(id, ms); }
+              private boolean askedBt;
+              @JavascriptInterface public int battery() { return np.battery(); }
+              @JavascriptInterface public int phoneBattery() { return np.phoneBattery(); }
+              @JavascriptInterface public int output() {
+                int o = np.output();
+                // Android 12+: baterai bluetooth butuh izin "Perangkat di sekitar" (ditanya sekali per sesi)
+                if (o == 2 && !askedBt && Build.VERSION.SDK_INT >= 31
+                    && checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != 0) {
+                  askedBt = true;
+                  runOnUiThread(() -> requestPermissions(new String[] {"android.permission.BLUETOOTH_CONNECT"}, 731));
+                }
+                return o;
+              }
+              @JavascriptInterface public void npVolume(double v) { np.volume((float) v); }
+              @JavascriptInterface public void npRelease(int id) { np.release(id); }
+              @JavascriptInterface public void npClear() { np.clearCache(); }
+
+              @JavascriptInterface
+              public void time(final int position, final int duration) {
+                runOnUiThread(() -> {
+                  MusicService.position = position;
+                  MusicService.duration = duration;
+                  if (MusicService.instance != null) MusicService.instance.time();
+                });
+              }
+
+              @JavascriptInterface
+              public void doc(final String html) {
+                runOnUiThread(() -> MusicService.doc = html);
+              }
+
+              @JavascriptInterface
+              public void sync(final String json) {
+                runOnUiThread(() -> {
+                  MusicService.data = json;
+                  if (MusicService.instance != null) MusicService.instance.sync();
+                });
+              }
+
+              @JavascriptInterface
+              public void pos(final double x, final double y, final double width) {
+                runOnUiThread(() -> {
+                  android.webkit.WebView w = getBridge().getWebView();
+                  if (width <= 0 || w.getWidth() <= 0) return;
+                  int[] at = new int[2];
+                  w.getLocationOnScreen(at);
+                  webX = at[0];
+                  webY = at[1];
+                  webScale = (float) (w.getWidth() / width);
+                  getSharedPreferences("music", MODE_PRIVATE).edit()
+                      .putInt("bx", Math.round(webX + (float) x * webScale))
+                      .putInt("by", Math.round(webY + (float) y * webScale))
+                      .apply();
+                });
+              }
+
+              @JavascriptInterface
+              public void exit() {
+                runOnUiThread(() -> {
+                  fullStop();
+                  finishAndRemoveTask();
+                  MainActivity.hardExit();
+                });
+              }
+
+              // Timer tidur di sisi native: tetap jalan walau halaman di latar belakang melambat.
+              // Habis waktu: musik berhenti, layanan dimatikan, aplikasi ditutup. ms <= 0 = batalkan.
+              private final Runnable sleepRun = new Runnable() {
+                public void run() {
+                  long left = sleepAt - android.os.SystemClock.elapsedRealtime();
+                  if (left > 0) uiH.postDelayed(this, Math.min(left, 5000));
+                  else MainActivity.shutdown();
+                }
+              };
+              private long sleepAt;
+
+              @JavascriptInterface
+              public void lang(final boolean en) {
+                MusicService.en = en;
+              }
+
+              @JavascriptInterface
+              public void sleep(final int ms) {
+                runOnUiThread(() -> {
+                  uiH.removeCallbacks(sleepRun);
+                  if (ms > 0) {
+                    sleepAt = android.os.SystemClock.elapsedRealtime() + ms;
+                    sleepRun.run();
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public boolean overlay() { return overlayOk(); }
+
+              // Buka halaman izin "tampil di atas aplikasi lain" langsung (dari tombol di panel musik)
+              @JavascriptInterface
+              public void overlayAsk() {
+                runOnUiThread(() -> {
+                  try {
+                    startActivity(new android.content.Intent(
+                        android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+                  } catch (Exception e) {}
+                });
+              }
+
+              @JavascriptInterface
+              public void minimize() {
+                runOnUiThread(() -> {
+                  // izin belum aktif & belum ditanya di sesi ini: tanya dulu (sekali), baru keluar pada ketukan berikutnya
+                  if (!overlayOk() && !askedOverlayRun && MusicService.instance != null) { askOverlay(); return; }
+                  moveTaskToBack(true);
+                });
+              }
+            }
+
+            // Halaman ini yang mengatur lagu berikutnya & tombol popup. Sebagian HP menidurkannya
+            // di latar belakang (mis. setelah video galeri), jadi bangunkan terus selama musik aktif.
+            private int awakeTick;
+            private final Runnable keepAwake = new Runnable() {
+              public void run() {
+                if (MusicService.instance != null && MusicService.playing) { // saat jeda: diam, hemat baterai
+                  try {
+                    android.webkit.WebView w = getBridge().getWebView();
+                    w.resumeTimers(); // murah: cukup tiap putaran
+                    // onResume + dispatchWindowVisibilityChanged memaksa WebView menghitung ulang tampilan.
+                    // Dilakukan tiap 1,5 dtk, ini memakan CPU berkala dan membuat suara tersendat sepersekian detik
+                    // saat layar terkunci. Cukup tiap ~9 dtk.
+                    if ((awakeTick++ % 6) == 0) {
+                      w.onResume();
+                      w.dispatchWindowVisibilityChanged(android.view.View.VISIBLE);
+                    }
+                  } catch (Throwable t) {}
+                  drainMusicCommands(); // langsung kembali kalau antrean kosong
+                }
+                uiH.postDelayed(this, (MusicService.instance != null && MusicService.playing) ? 1500 : 8000); // jeda: jarang saja
+              }
+            };
+            @Override
+            public void onStart() {
+              super.onStart();
+              uiH.removeCallbacks(keepAwake);
+              MusicService.background = false;
+              if (MusicService.instance != null) MusicService.instance.refresh();
+            }
+
+            // Latar jendela transparan (efek glass): wallpaper terlihat. Dipasang sekali, tidak disentuh ulang.
+            private boolean bgGlass = true;
+            private boolean glassSet = false;
+            private void glassBgOn() {
+              try {
+                if (bgGlass && glassSet) return;
+                bgGlass = true;
+                glassSet = true;
+                getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+              } catch (Throwable t) {}
+            }
+
+            // Izin notifikasi (Android 13+): diminta sekali saja, supaya kontrol musik di latar tampil
+            private void askNotifPerm() {
+              try {
+                if (Build.VERSION.SDK_INT < 33) return;
+                android.content.SharedPreferences sp = getSharedPreferences("ui", MODE_PRIVATE);
+                if (sp.getBoolean("notifAsked", false)) return;
+                if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+                sp.edit().putBoolean("notifAsked", true).apply();
+                requestPermissions(new String[] { "android.permission.POST_NOTIFICATIONS" }, 7301);
+              } catch (Throwable t) {}
+            }
+
+            // Saat ditinggalkan: salinan save terakhir langsung disimpan (sebelum sistem sempat mematikan tampilan)
+            @Override
+            public void onPause() {
+              try { getBridge().getWebView().evaluateJavascript("window.__sesNow&&window.__sesNow()", null); } catch (Throwable t) {}
+              super.onPause();
+            }
+
+            // Tiap sentuhan baru: cek ulang refresh rate pengaturan HP (diganti 60/90/120Hz saat aplikasi terbuka)
+            private long hzTouchAt;
+            @Override
+            public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+              if (ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                long now = android.os.SystemClock.uptimeMillis();
+                if (now - hzTouchAt > 400) {
+                  hzTouchAt = now;
+                  try {
+                    android.view.WindowManager.LayoutParams hzp = getWindow().getAttributes();
+                    float hzR = hzp.preferredRefreshRate;
+                    int hzM = hzp.preferredDisplayModeId;
+                    MusicService.applyHz(this, hzp);
+                    if (hzR != hzp.preferredRefreshRate || hzM != hzp.preferredDisplayModeId) {
+                      getWindow().setAttributes(hzp);
+                      MusicService.pinViewHz(getWindow().getDecorView());
+                      MusicService.pinViewHz(getBridge().getWebView());
+                    }
+                  } catch (Throwable t) {}
+                }
+              }
+              return super.dispatchTouchEvent(ev);
+            }
+
+            @Override
+            public void onResume() {
+              super.onResume();
+              try {
+                glassBgOn();
+              } catch (Throwable t) {}
+              current = this;
+              if (overlayHintPending) {
+                overlayHintPending = false;
+                if (!overlayOk()) uiH.postDelayed(new Runnable() {
+                  public void run() {
+                    appToast(MusicService.en
+                        ? "Turn on \"Display over other apps\" so the music button shows outside the app"
+                        : "Aktifkan izin \"Tampil di atas aplikasi lain\" agar tombol musik muncul di luar aplikasi", false);
+                  }
+                }, 700);
+              }
+              pushAnim();
+              try { getBridge().getWebView().resumeTimers(); } catch (Throwable t) {}
+              uiH.postDelayed(MainActivity::drainMusicCommands, 150);
+              try {
+                android.view.WindowManager.LayoutParams hzp = getWindow().getAttributes();
+                float hzR0 = hzp.preferredRefreshRate;
+                int hzM0 = hzp.preferredDisplayModeId;
+                MusicService.applyHz(this, hzp);
+                if (hzR0 != hzp.preferredRefreshRate || hzM0 != hzp.preferredDisplayModeId) { // tanpa perubahan = tanpa kedip
+                  getWindow().setAttributes(hzp);
+                  MusicService.pinViewHz(getWindow().getDecorView());
+                  MusicService.pinViewHz(getBridge().getWebView());
+                }
+              } catch (Throwable t) {}
+            }
+
+            // Sebagian HP (MIUI/HyperOS, One UI) mereset rate saat fokus kembali / ada overlay (piringan musik)
+            @Override
+            public void onWindowFocusChanged(boolean hasFocus) {
+              super.onWindowFocusChanged(hasFocus);
+              if (!hasFocus) return;
+              try {
+                android.view.WindowManager.LayoutParams hzp = getWindow().getAttributes();
+                float hzR0 = hzp.preferredRefreshRate;
+                int hzM0 = hzp.preferredDisplayModeId;
+                MusicService.applyHz(this, hzp);
+                if (hzR0 != hzp.preferredRefreshRate || hzM0 != hzp.preferredDisplayModeId) { // tanpa perubahan = tanpa kedip
+                  getWindow().setAttributes(hzp);
+                  MusicService.pinViewHz(getWindow().getDecorView());
+                  MusicService.pinViewHz(getBridge().getWebView());
+                }
+              } catch (Throwable t) {}
+            }
+
+            // Tampilkan pesan lewat toast bawaan aplikasi (halaman), bukan toast Android
+            private void appToast(String msg, boolean err) {
+              try {
+                getBridge().getWebView().evaluateJavascript("typeof toast==='function'&&toast("
+                    + org.json.JSONObject.quote(msg) + "," + err + ")", null);
+              } catch (Throwable t) {}
+            }
+
+            private long overlayToastAt;
+            private boolean overlayHintPending;
+            @Override
+            protected void onUserLeaveHint() {
+              super.onUserLeaveHint();
+              try {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (MusicService.instance != null && !overlayOk() && now - overlayToastAt > 60000) {
+                  overlayToastAt = now;
+                  overlayHintPending = true; // ditampilkan sebagai toast aplikasi saat kembali ke aplikasi
+                }
+              } catch (Throwable t) {}
+            }
+
+            @Override
+            public void onStop() {
+              super.onStop();
+              try { getBridge().getWebView().resumeTimers(); } catch (Throwable t) {}
+              MusicService.background = true;
+              if (MusicService.instance != null) MusicService.instance.refresh();
+              uiH.removeCallbacks(keepAwake);
+              uiH.postDelayed(keepAwake, 300);
+            }
+
+            @Override
+            public void onDestroy() {
+              uiH.removeCallbacksAndMessages(null);
+              try { if (animObs != null) getContentResolver().unregisterContentObserver(animObs); } catch (Throwable t) {}
+              if (np != null) np.destroy();
+              stopService(new android.content.Intent(this, MusicService.class));
+              if (current == this) current = null;
+              synchronized (pendingMusicCommands) { drainingMusicCommands = false; activeDrainToken++; }
+              super.onDestroy();
+            }
+
+            // Dari tombol power di popup musik: hentikan musik lalu tutup aplikasi
+            // Akhiri proses aplikasi sepenuhnya (bukan hanya menutup layar), supaya tidak tersisa di memori / latar belakang.
+            // Handler sendiri (bukan uiH) karena uiH dibersihkan di onDestroy.
+            static void hardExit() {
+              new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                public void run() {
+                  try { android.os.Process.killProcess(android.os.Process.myPid()); } catch (Throwable t) {}
+                  System.exit(0);
+                }
+              }, 350);
+            }
+
+            // Matikan semua yang berjalan: musik, fokus audio, timer tidur, antrean perintah, halaman web,
+            // layanan latar, notifikasi, dan jendela melayang. Prosesnya dibunuh setelah ini (hardExit).
+            private void fullStop() {
+              try { uiH.removeCallbacksAndMessages(null); } catch (Throwable t) {}
+              synchronized (pendingMusicCommands) { pendingMusicCommands.clear(); drainingMusicCommands = false; activeDrainToken++; }
+              MusicService.background = false;
+              MusicService.playing = false;
+              MusicService.doc = "";
+              MusicService.data = "null";
+              try { np.stop(); } catch (Throwable t) {}
+              try { stopService(new android.content.Intent(this, MusicService.class)); } catch (Throwable t) {}
+              try {
+                android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancelAll();
+              } catch (Throwable t) {}
+              try {
+                android.webkit.WebView w = getBridge().getWebView();
+                w.stopLoading();
+                w.loadUrl("about:blank");
+                w.onPause();
+                w.pauseTimers();
+              } catch (Throwable t) {}
+            }
+
+            static void shutdown() {
+              final MainActivity a = current;
+              if (a == null) { hardExit(); return; } // layar sudah tertutup tapi layanan musik masih hidup
+              try { command("pwr"); } catch (Throwable t) {}
+              // Handler sendiri (bukan uiH) supaya tetap jalan walau layar aplikasi di latar belakang
+              new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                public void run() {
+                  try { a.fullStop(); } catch (Throwable t) {}
+                  try { a.finishAndRemoveTask(); } catch (Throwable t) {}
+                  hardExit();
+                }
+              }, 250);
+            }
+
+            private void nativeConfirm() {
+              MainActivity.this.finish();
+            }
+
+            private android.database.ContentObserver animObs;
+            private void pushAnim() {
+              try {
+                float sc = android.provider.Settings.Global.getFloat(getContentResolver(),
+                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
+                getBridge().getWebView().evaluateJavascript("window.__setAnim&&window.__setAnim(" + sc + ")", null);
+              } catch (Throwable t) {}
+            }
+
+            // Strip warna di area bar navigasi sistem (bawah): warnanya dikirim halaman supaya menyatu dengan menu bawah / latar UI
+            private View navFill;
+            private int navFillH = 0;
+            private int navFillColor = android.graphics.Color.TRANSPARENT;
+            private void applyNavFill() {
+              try {
+                if (navFill == null) {
+                  navFill = new View(this);
+                  navFill.setClickable(false);
+                  ((android.view.ViewGroup) getWindow().getDecorView()).addView(navFill,
+                      new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, android.view.Gravity.BOTTOM));
+                }
+                android.widget.FrameLayout.LayoutParams lp = (android.widget.FrameLayout.LayoutParams) navFill.getLayoutParams();
+                if (lp.height != navFillH) { lp.height = navFillH; navFill.setLayoutParams(lp); }
+                navFill.setBackgroundColor(navFillColor);
+              } catch (Throwable t) {}
+            }
+
+            private int topDp = 0;
+            private int botDp = 0;
+            private int leftDp = 0, rightDp = 0; // landscape: lebar poni kamera / tombol navigasi di kiri-kanan
+
+            private void pushTop() {
+              try {
+                getBridge().getWebView().post(new Runnable() {
+                  public void run() {
+                    try { getBridge().getWebView().evaluateJavascript("window.__setTop&&window.__setTop(" + topDp + ");window.__setSides&&window.__setSides(" + leftDp + "," + rightDp + ");window.__setBottom&&window.__setBottom(" + botDp + ")", null); } catch (Throwable t) {}
+                  }
+                });
+              } catch (Throwable t) {}
+            }
+
+            // Folder tujuan simpan pilihan pengguna (kosong = Download)
+            private static final int PICK_SAVE_DIR = 7311;
+            private android.content.SharedPreferences savePrefs() {
+              return getSharedPreferences("save_dir", MODE_PRIVATE);
+            }
+
+            private String folderName(Uri tree) {
+              String id = android.provider.DocumentsContract.getTreeDocumentId(tree);
+              String n = id.substring(id.indexOf(':') + 1);
+              return n.length() > 0 ? n : (MusicService.en ? "Internal storage" : "Penyimpanan internal");
+            }
+
+            private void dropFolder() {
+              String old = savePrefs().getString("tree", null);
+              savePrefs().edit().remove("tree").apply();
+              if (old != null) try {
+                getContentResolver().releasePersistableUriPermission(Uri.parse(old),
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+              } catch (Exception e) {}
+            }
+
+            @Override
+            protected void onActivityResult(int req, int res, android.content.Intent data) {
+              if (req != PICK_SAVE_DIR) {
+                super.onActivityResult(req, res, data);
+                return;
+              }
+              if (res != RESULT_OK || data == null || data.getData() == null) return;
+              try {
+                Uri tree = data.getData();
+                getContentResolver().takePersistableUriPermission(tree,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                if (!tree.toString().equals(savePrefs().getString("tree", null))) dropFolder();
+                savePrefs().edit().putString("tree", tree.toString()).apply();
+                getBridge().getWebView().evaluateJavascript("window.__saveDir&&window.__saveDir()", null);
+              } catch (Exception e) {
+                appToast(MusicService.en ? "That folder cannot be used" : "Folder itu tidak bisa dipakai", true);
+              }
+            }
+
+            private class Saver {
+              // Izin notifikasi untuk tombol di Pengaturan
+              @JavascriptInterface
+              public boolean notifOn() {
+                try {
+                  return androidx.core.app.NotificationManagerCompat.from(MainActivity.this).areNotificationsEnabled();
+                } catch (Throwable t) { return true; }
+              }
+
+              // Belum aktif: minta izin lewat dialog sistem (Android 13+). Kalau sistem sudah tidak mau menampilkan dialog
+              // (ditolak dua kali), buka halaman pengaturan notifikasi aplikasi.
+              @JavascriptInterface
+              public void notifAsk() {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try {
+                      if (notifOn()) return;
+                      android.content.SharedPreferences sp = getSharedPreferences("ui", MODE_PRIVATE);
+                      if (Build.VERSION.SDK_INT >= 33
+                          && (!sp.getBoolean("notifAsked", false) || shouldShowRequestPermissionRationale("android.permission.POST_NOTIFICATIONS"))) {
+                        sp.edit().putBoolean("notifAsked", true).apply();
+                        requestPermissions(new String[] { "android.permission.POST_NOTIFICATIONS" }, 7301);
+                        return;
+                      }
+                      notifSettings();
+                    } catch (Throwable t) {}
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public void notifSettings() {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try {
+                      startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                          .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
+                    } catch (Throwable t) {}
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public String folder() {
+                try {
+                  String t = savePrefs().getString("tree", null);
+                  return t == null ? "" : folderName(Uri.parse(t));
+                } catch (Exception e) { return ""; }
+              }
+
+              // Buka game 73eFootball (tanpa mengubah Folder Simpan). false = game tidak terpasang
+              @JavascriptInterface
+              public boolean launchGame() {
+                try {
+                  android.content.Intent i = getPackageManager().getLaunchIntentForPackage("com.efootball73.revival.app");
+                  if (i == null) return false;
+                  i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                  startActivity(i);
+                  return true;
+                } catch (Throwable t) {
+                  return false;
+                }
+              }
+
+              // Buka tautan di browser HP (dipakai saat 73eFootball belum terpasang: halaman unduhan)
+              @JavascriptInterface
+              public boolean openUrl(String url) {
+                try {
+                  if (url == null || !url.startsWith("https://")) return false;
+                  android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url));
+                  i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                  startActivity(i);
+                  return true;
+                } catch (Throwable t) {
+                  return false;
+                }
+              }
+
+              @JavascriptInterface
+              public void pickFolder() {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try {
+                      startActivityForResult(new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_SAVE_DIR);
+                    } catch (Exception e) {
+                      appToast(MusicService.en ? "No folder picker on this phone" : "HP ini tidak punya pemilih folder", true);
+                    }
+                  }
+                });
+              }
+
+              // Getar sentuhan ringan langsung lewat motor getar (izin VIBRATE). Dulu lewat performHapticFeedback: di MIUI/HyperOS
+              // itu diabaikan kalau "Getar saat disentuh" HP mati atau pola KEYBOARD_TAP/VIRTUAL_KEY kosong, jadi tidak terasa apa-apa.
+              private android.os.Vibrator vib;
+              private android.os.Vibrator vib() {
+                if (vib == null) {
+                  if (Build.VERSION.SDK_INT >= 31) {
+                    android.os.VibratorManager m = (android.os.VibratorManager) getSystemService(android.content.Context.VIBRATOR_MANAGER_SERVICE);
+                    if (m != null) vib = m.getDefaultVibrator();
+                  } else {
+                    vib = (android.os.Vibrator) getSystemService(android.content.Context.VIBRATOR_SERVICE);
+                  }
+                }
+                return vib;
+              }
+
+              @JavascriptInterface
+              public void haptic(final int ms) {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try {
+                      android.os.Vibrator v = vib();
+                      if (v == null || !v.hasVibrator()) return;
+                      int fx = ms >= 20 ? android.os.VibrationEffect.EFFECT_HEAVY_CLICK
+                          : ms >= 12 ? android.os.VibrationEffect.EFFECT_CLICK : android.os.VibrationEffect.EFFECT_TICK;
+                      // Efek bawaan hanya kalau HP memang mendukungnya (motor haptic bagus). Selain itu: getar singkat biasa,
+                      // dibuat sedikit lebih lama karena motor getar biasa (seperti POCO X3) tidak terasa di bawah ~15 ms.
+                      if (Build.VERSION.SDK_INT >= 30 && v.areAllEffectsSupported(fx) == android.os.Vibrator.VIBRATION_EFFECT_SUPPORT_YES) {
+                        v.vibrate(android.os.VibrationEffect.createPredefined(fx));
+                      } else {
+                        long len = ms >= 20 ? 30 : ms >= 12 ? 22 : 15;
+                        int amp = v.hasAmplitudeControl() ? (ms >= 20 ? 200 : ms >= 12 ? 150 : 110) : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
+                        v.vibrate(android.os.VibrationEffect.createOneShot(len, amp));
+                      }
+                    } catch (Throwable t) {}
+                  }
+                });
+              }
+
+              // Sesi terakhir: ditulis sinkron ke penyimpanan internal app (aman walau app di-swipe / dimatikan sistem)
+              private File sesFile() { return new File(getFilesDir(), "session.cur"); }
+
+              @JavascriptInterface
+              public boolean sesWrite(String text) {
+                try {
+                  if (text == null) return false;
+                  File f = sesFile();
+                  File tmp = new File(f.getParentFile(), "session.tmp");
+                  FileOutputStream o = new FileOutputStream(tmp);
+                  try {
+                    o.write(text.getBytes("UTF-8"));
+                    o.flush();
+                    try { o.getFD().sync(); } catch (Throwable t) {}
+                  } finally { o.close(); }
+                  if (f.exists()) f.delete();
+                  return tmp.renameTo(f);
+                } catch (Throwable e) { return false; }
+              }
+
+              @JavascriptInterface
+              public String sesRead() {
+                try {
+                  File f = sesFile();
+                  if (!f.exists() || f.length() == 0) return "";
+                  FileInputStream in = new FileInputStream(f);
+                  java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                  try {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                  } finally { in.close(); }
+                  return bo.toString("UTF-8");
+                } catch (Throwable e) { return ""; }
+              }
+
+              @JavascriptInterface
+              public void sesClear() {
+                try { sesFile().delete(); } catch (Throwable e) {}
+              }
+
+              @JavascriptInterface
+              public void resetFolder() { dropFolder(); }
+              @JavascriptInterface
+              public int top() { return topDp; }
+              @JavascriptInterface
+              public int bottom() { return botDp; }
+              @JavascriptInterface
+              public String sides() { return leftDp + "," + rightDp; }
+
+              // HP lemah: mode glass (transparan + blur) dimatikan secara bawaan
+              @JavascriptInterface
+              public boolean lowEnd() {
+                try {
+                  android.app.ActivityManager m = (android.app.ActivityManager) getSystemService(android.content.Context.ACTIVITY_SERVICE);
+                  return m.isLowRamDevice() || m.getMemoryClass() <= 128 || Runtime.getRuntime().availableProcessors() <= 4;
+                } catch (Throwable t) { return false; }
+              }
+
+              // Warna bar navigasi bawah ikut UI app (dikirim halaman tiap tema / menu bawah berubah)
+              @JavascriptInterface
+              public void navBar(final String hex) {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try {
+                      int c = android.graphics.Color.parseColor(hex);
+                      navFillColor = c;
+                      applyNavFill();
+                      boolean light = android.graphics.Color.alpha(c) > 200 && androidx.core.graphics.ColorUtils.calculateLuminance(c) > 0.5;
+                      WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView()).setAppearanceLightNavigationBars(light);
+                    } catch (Throwable t) {}
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public void bar(final String hex) {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try { getWindow().setStatusBarColor(android.graphics.Color.parseColor(hex)); } catch (Exception e) {}
+                  }
+                });
+              }
+
+              // Blur wallpaper di belakang jendela (Android 12+), 0 = mati
+              @JavascriptInterface
+              public void blur(final int px) {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try {
+                      if (Build.VERSION.SDK_INT >= 31) getWindow().setBackgroundBlurRadius(Math.max(0, Math.min(60, px)));
+                    } catch (Throwable t) {}
+                  }
+                });
+              }
+
+              // Uji performa: WebView mode GPU (hardware layer) hidup/mati
+              @JavascriptInterface
+              public void layer(final boolean hw) {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try { getBridge().getWebView().setLayerType(hw ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE, null); } catch (Throwable t) {}
+                  }
+                });
+              }
+
+              // Uji performa: kunci layar 60 Hz (true) atau ikut pengaturan HP (false)
+              @JavascriptInterface
+              public void hz60(final boolean on) {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    try {
+                      MusicService.force60 = on;
+                      android.view.WindowManager.LayoutParams hzp = getWindow().getAttributes();
+                      MusicService.applyHz(MainActivity.this, hzp);
+                      getWindow().setAttributes(hzp);
+                      MusicService.pinViewHz(getWindow().getDecorView());
+                      MusicService.pinViewHz(getBridge().getWebView());
+                    } catch (Throwable t) {}
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public int sdk() {
+                return Build.VERSION.SDK_INT;
+              }
+
+              // Skala animasi dari pengaturan HP (Opsi Pengembang). 1 = normal, 0 = mati
+              @JavascriptInterface
+              public double anim() {
+                try {
+                  return android.provider.Settings.Global.getFloat(getContentResolver(),
+                      android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
+                } catch (Throwable t) {
+                  return 1;
+                }
+              }
+
+              // Daftar file .imlsave di Folder Simpan (JSON: id, name, size, mod), terbaru dulu. "" = belum ada folder / gagal
+              @JavascriptInterface
+              public String list() {
+                try {
+                  String tree = savePrefs().getString("tree", null);
+                  if (tree == null) return "";
+                  Uri t = Uri.parse(tree);
+                  Uri kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(t,
+                      android.provider.DocumentsContract.getTreeDocumentId(t));
+                  java.util.ArrayList<String[]> out = new java.util.ArrayList<String[]>();
+                  android.database.Cursor c = getContentResolver().query(kids, new String[] {
+                      android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                      android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                      android.provider.DocumentsContract.Document.COLUMN_SIZE,
+                      android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED }, null, null, null);
+                  if (c == null) return "";
+                  try {
+                    while (c.moveToNext()) {
+                      String n = c.getString(1);
+                      if (n == null || !n.toLowerCase().endsWith(".imlsave")) continue;
+                      out.add(new String[] { c.getString(0), n, String.valueOf(c.getLong(2)), String.valueOf(c.getLong(3)) });
+                    }
+                  } finally { c.close(); }
+                  java.util.Collections.sort(out, new java.util.Comparator<String[]>() {
+                    public int compare(String[] a, String[] b) { return Long.compare(Long.parseLong(b[3]), Long.parseLong(a[3])); }
+                  });
+                  org.json.JSONArray arr = new org.json.JSONArray();
+                  for (int i = 0; i < out.size() && i < 30; i++) {
+                    String[] r = out.get(i);
+                    org.json.JSONObject o = new org.json.JSONObject();
+                    o.put("id", r[0]); o.put("name", r[1]); o.put("size", Long.parseLong(r[2])); o.put("mod", Long.parseLong(r[3]));
+                    arr.put(o);
+                  }
+                  return arr.toString();
+                } catch (Throwable e) { return ""; }
+              }
+
+              // Baca satu file dari Folder Simpan (id dari list()), hasil base64. "" = gagal
+              @JavascriptInterface
+              public String read(String docId) {
+                try {
+                  String tree = savePrefs().getString("tree", null);
+                  if (tree == null || docId == null) return "";
+                  Uri f = android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse(tree), docId);
+                  InputStream in = getContentResolver().openInputStream(f);
+                  if (in == null) return "";
+                  java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                  byte[] buf = new byte[65536];
+                  int n;
+                  while ((n = in.read(buf)) > 0) {
+                    bo.write(buf, 0, n);
+                    if (bo.size() > 80 * 1024 * 1024) { in.close(); return ""; }
+                  }
+                  in.close();
+                  return Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP);
+                } catch (Throwable e) { return ""; }
+              }
+
+              // Cari subfolder bernama `name` di dalam folder `parent` (URI dokumen); kalau belum ada, dibuat. null = gagal.
+              private Uri childDir(Uri tree, Uri parent, String name) {
+                try {
+                  android.content.ContentResolver cr = getContentResolver();
+                  Uri kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,
+                      android.provider.DocumentsContract.getDocumentId(parent));
+                  android.database.Cursor c = cr.query(kids, new String[] {
+                      android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                      android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                      android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE }, null, null, null);
+                  if (c != null) {
+                    try {
+                      while (c.moveToNext()) {
+                        if (name.equals(c.getString(1))
+                            && android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)))
+                          return android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0));
+                      }
+                    } finally { c.close(); }
+                  }
+                  return android.provider.DocumentsContract.createDocument(cr, parent,
+                      android.provider.DocumentsContract.Document.MIME_TYPE_DIR, name);
+                } catch (Throwable e) { return null; }
+              }
+
+              private boolean hasChild(Uri tree, Uri parent, String name) {
+                try {
+                  Uri kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,
+                      android.provider.DocumentsContract.getDocumentId(parent));
+                  android.database.Cursor c = getContentResolver().query(kids, new String[] {
+                      android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null);
+                  if (c == null) return false;
+                  try {
+                    while (c.moveToNext()) if (name.equals(c.getString(0))) return true;
+                  } finally { c.close(); }
+                } catch (Throwable e) {}
+                return false;
+              }
+
+              // "Hapus" satu file .imlsave dari Folder Simpan (id dari list()): file dipindahkan ke subfolder tersembunyi
+              // ".sampah" di dalam folder pilihan pengguna (awalan titik = tidak terlihat di pengelola file / galeri),
+              // jadi tidak hilang permanen. Salinan diperiksa dulu; kalau gagal, file asli TIDAK dihapus. Hanya .imlsave.
+              @JavascriptInterface
+              public boolean remove(String docId) {
+                try {
+                  String tree = savePrefs().getString("tree", null);
+                  if (tree == null || docId == null) return false;
+                  Uri t = Uri.parse(tree);
+                  android.content.ContentResolver cr = getContentResolver();
+                  Uri f = android.provider.DocumentsContract.buildDocumentUriUsingTree(t, docId);
+                  android.database.Cursor c = cr.query(f, new String[] {
+                      android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null);
+                  String n = null;
+                  if (c != null) {
+                    try { if (c.moveToFirst()) n = c.getString(0); } finally { c.close(); }
+                  }
+                  if (n == null || !n.toLowerCase().endsWith(".imlsave")) return false;
+                  Uri root = android.provider.DocumentsContract.buildDocumentUriUsingTree(t,
+                      android.provider.DocumentsContract.getTreeDocumentId(t));
+                  Uri bak = childDir(t, root, ".sampah");
+                  if (bak == null) return false;
+                  String dest = hasChild(t, bak, n) ? (System.currentTimeMillis() + "_" + n) : n;
+                  Uri nf = android.provider.DocumentsContract.createDocument(cr, bak, "application/octet-stream", dest);
+                  if (nf == null) return false;
+                  long total = 0;
+                  boolean ok = false;
+                  InputStream in = cr.openInputStream(f);
+                  OutputStream out = cr.openOutputStream(nf);
+                  try {
+                    if (in != null && out != null) {
+                      byte[] buf = new byte[65536];
+                      int k;
+                      while ((k = in.read(buf)) > 0) { out.write(buf, 0, k); total += k; }
+                      out.flush();
+                      ok = true;
+                    }
+                  } finally {
+                    try { if (in != null) in.close(); } catch (Throwable e) {}
+                    try { if (out != null) out.close(); } catch (Throwable e) {}
+                  }
+                  if (ok) { // pastikan ukuran salinan sama sebelum aslinya dihapus
+                    android.database.Cursor sc = cr.query(nf, new String[] {
+                        android.provider.DocumentsContract.Document.COLUMN_SIZE }, null, null, null);
+                    if (sc != null) {
+                      try { if (sc.moveToFirst() && !sc.isNull(0) && sc.getLong(0) != total) ok = false; }
+                      finally { sc.close(); }
+                    }
+                  }
+                  if (!ok) {
+                    try { android.provider.DocumentsContract.deleteDocument(cr, nf); } catch (Throwable e) {}
+                    return false;
+                  }
+                  return android.provider.DocumentsContract.deleteDocument(cr, f);
+                } catch (Throwable e) { return false; }
+              }
+
+              // ===== Sampah (.sampah): daftar, pulihkan, hapus permanen, hapus otomatis =====
+              // Cari subfolder `name` di `parent` TANPA membuatnya. null = tidak ada.
+              private Uri findDir(Uri tree, Uri parent, String name) {
+                try {
+                  Uri kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,
+                      android.provider.DocumentsContract.getDocumentId(parent));
+                  android.database.Cursor c = getContentResolver().query(kids, new String[] {
+                      android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                      android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                      android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE }, null, null, null);
+                  if (c == null) return null;
+                  try {
+                    while (c.moveToNext()) {
+                      if (name.equals(c.getString(1))
+                          && android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)))
+                        return android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0));
+                    }
+                  } finally { c.close(); }
+                } catch (Throwable e) {}
+                return null;
+              }
+
+              // Isi .sampah: {id, name, size, mod}, hanya .imlsave, terbaru dulu. null = tidak ada folder / gagal.
+              private java.util.ArrayList<String[]> trashItems() {
+                try {
+                  String tree = savePrefs().getString("tree", null);
+                  if (tree == null) return null;
+                  Uri t = Uri.parse(tree);
+                  Uri root = android.provider.DocumentsContract.buildDocumentUriUsingTree(t,
+                      android.provider.DocumentsContract.getTreeDocumentId(t));
+                  Uri dir = findDir(t, root, ".sampah");
+                  if (dir == null) return null;
+                  Uri kids = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(t,
+                      android.provider.DocumentsContract.getDocumentId(dir));
+                  android.database.Cursor c = getContentResolver().query(kids, new String[] {
+                      android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                      android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                      android.provider.DocumentsContract.Document.COLUMN_SIZE,
+                      android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED }, null, null, null);
+                  if (c == null) return null;
+                  java.util.ArrayList<String[]> out = new java.util.ArrayList<String[]>();
+                  try {
+                    while (c.moveToNext()) {
+                      String n = c.getString(1);
+                      if (n == null || !n.toLowerCase().endsWith(".imlsave")) continue;
+                      out.add(new String[] { c.getString(0), n,
+                          String.valueOf(c.isNull(2) ? 0L : c.getLong(2)),
+                          String.valueOf(c.isNull(3) ? 0L : c.getLong(3)) });
+                    }
+                  } finally { c.close(); }
+                  java.util.Collections.sort(out, new java.util.Comparator<String[]>() {
+                    public int compare(String[] a, String[] b) { return Long.compare(Long.parseLong(b[3]), Long.parseLong(a[3])); }
+                  });
+                  return out;
+                } catch (Throwable e) { return null; }
+              }
+
+              @JavascriptInterface
+              public int trashCount() {
+                java.util.ArrayList<String[]> a = trashItems();
+                return a == null ? 0 : a.size();
+              }
+
+              @JavascriptInterface
+              public String trashList() {
+                try {
+                  java.util.ArrayList<String[]> a = trashItems();
+                  org.json.JSONArray arr = new org.json.JSONArray();
+                  if (a != null) for (int i = 0; i < a.size(); i++) {
+                    String[] r = a.get(i);
+                    org.json.JSONObject o = new org.json.JSONObject();
+                    o.put("id", r[0]); o.put("name", r[1]); o.put("size", Long.parseLong(r[2])); o.put("mod", Long.parseLong(r[3]));
+                    arr.put(o);
+                  }
+                  return arr.toString();
+                } catch (Throwable e) { return "[]"; }
+              }
+
+              private boolean inTrash(String docId) {
+                java.util.ArrayList<String[]> a = trashItems();
+                if (a == null || docId == null) return false;
+                for (int i = 0; i < a.size(); i++) if (docId.equals(a.get(i)[0])) return true;
+                return false;
+              }
+
+              // Kembalikan satu file dari .sampah ke folder simpan. "ok" = berhasil, selain itu alasan gagal.
+              // Disalin dulu dan ukurannya diperiksa; file di .sampah baru dihapus kalau salinan sama persis.
+              @JavascriptInterface
+              public String trashRestore(String docId) {
+                try {
+                  if (!inTrash(docId)) return "tidak ada";
+                  String tree = savePrefs().getString("tree", null);
+                  if (tree == null) return "folder belum dipilih";
+                  Uri t = Uri.parse(tree);
+                  android.content.ContentResolver cr = getContentResolver();
+                  Uri f = android.provider.DocumentsContract.buildDocumentUriUsingTree(t, docId);
+                  String n = null;
+                  android.database.Cursor c = cr.query(f, new String[] {
+                      android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null);
+                  if (c != null) {
+                    try { if (c.moveToFirst()) n = c.getString(0); } finally { c.close(); }
+                  }
+                  if (n == null) return "nama tidak terbaca";
+                  Uri root = android.provider.DocumentsContract.buildDocumentUriUsingTree(t,
+                      android.provider.DocumentsContract.getTreeDocumentId(t));
+                  String dest = hasChild(t, root, n) ? ("pulih_" + System.currentTimeMillis() + "_" + n) : n;
+                  Uri nf = android.provider.DocumentsContract.createDocument(cr, root, "application/octet-stream", dest);
+                  if (nf == null) return "gagal membuat file";
+                  long total = 0;
+                  boolean ok = false;
+                  InputStream in = cr.openInputStream(f);
+                  OutputStream out = cr.openOutputStream(nf);
+                  try {
+                    if (in != null && out != null) {
+                      byte[] buf = new byte[65536];
+                      int k;
+                      while ((k = in.read(buf)) > 0) { out.write(buf, 0, k); total += k; }
+                      out.flush();
+                      ok = true;
+                    }
+                  } finally {
+                    try { if (in != null) in.close(); } catch (Throwable e) {}
+                    try { if (out != null) out.close(); } catch (Throwable e) {}
+                  }
+                  if (ok) {
+                    android.database.Cursor sc = cr.query(nf, new String[] {
+                        android.provider.DocumentsContract.Document.COLUMN_SIZE }, null, null, null);
+                    if (sc != null) {
+                      try { if (sc.moveToFirst() && !sc.isNull(0) && sc.getLong(0) != total) ok = false; }
+                      finally { sc.close(); }
+                    }
+                  }
+                  if (!ok) {
+                    try { android.provider.DocumentsContract.deleteDocument(cr, nf); } catch (Throwable e) {}
+                    return "salinan gagal";
+                  }
+                  try { android.provider.DocumentsContract.deleteDocument(cr, f); } catch (Throwable e) {}
+                  return "ok";
+                } catch (Throwable e) { return "gagal"; }
+              }
+
+              // Hapus permanen satu file dari .sampah (hanya yang memang ada di .sampah).
+              @JavascriptInterface
+              public boolean trashDelete(String docId) {
+                try {
+                  if (!inTrash(docId)) return false;
+                  String tree = savePrefs().getString("tree", null);
+                  Uri f = android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse(tree), docId);
+                  return android.provider.DocumentsContract.deleteDocument(getContentResolver(), f);
+                } catch (Throwable e) { return false; }
+              }
+
+              // Kosongkan .sampah. Mengembalikan jumlah file yang terhapus.
+              @JavascriptInterface
+              public int trashEmpty() {
+                int n = 0;
+                try {
+                  java.util.ArrayList<String[]> a = trashItems();
+                  if (a == null) return 0;
+                  Uri t = Uri.parse(savePrefs().getString("tree", null));
+                  for (int i = 0; i < a.size(); i++) {
+                    try {
+                      Uri f = android.provider.DocumentsContract.buildDocumentUriUsingTree(t, a.get(i)[0]);
+                      if (android.provider.DocumentsContract.deleteDocument(getContentResolver(), f)) n++;
+                    } catch (Throwable e) {}
+                  }
+                } catch (Throwable e) {}
+                return n;
+              }
+
+              // Hapus otomatis file di .sampah yang sudah lebih dari `days` hari (waktu = saat dipindahkan ke sampah).
+              // File yang waktunya tidak terbaca (0) dilewati, jadi tidak pernah terhapus karena salah baca.
+              @JavascriptInterface
+              public int trashPurge(int days) {
+                int n = 0;
+                try {
+                  if (days < 1) return 0;
+                  java.util.ArrayList<String[]> a = trashItems();
+                  if (a == null) return 0;
+                  Uri t = Uri.parse(savePrefs().getString("tree", null));
+                  long lim = System.currentTimeMillis() - days * 86400000L;
+                  for (int i = 0; i < a.size(); i++) {
+                    long mod = Long.parseLong(a.get(i)[3]);
+                    if (mod <= 0 || mod >= lim) continue;
+                    try {
+                      Uri f = android.provider.DocumentsContract.buildDocumentUriUsingTree(t, a.get(i)[0]);
+                      if (android.provider.DocumentsContract.deleteDocument(getContentResolver(), f)) n++;
+                    } catch (Throwable e) {}
+                  }
+                } catch (Throwable e) {}
+                return n;
+              }
+
+              @JavascriptInterface
+              public String save(final String name, String b64) {
+                try {
+                  byte[] data = Base64.decode(b64, Base64.DEFAULT);
+                  OutputStream os = null;
+                  String where = "Download";
+                  String fileName = name;
+                  final String tree = savePrefs().getString("tree", null);
+                  if (tree != null) try {
+                    Uri t = Uri.parse(tree);
+                    Uri dir = android.provider.DocumentsContract.buildDocumentUriUsingTree(t,
+                        android.provider.DocumentsContract.getTreeDocumentId(t));
+                    Uri parent = dir;
+                    int slash = name.indexOf('/');
+                    if (slash > 0) { // "subfolder/nama.imlsave": buat subfolder di folder pilihan (mis. backup)
+                      Uri sub = childDir(t, dir, name.substring(0, slash));
+                      if (sub != null) { parent = sub; fileName = name.substring(slash + 1); }
+                    }
+                    Uri f = android.provider.DocumentsContract.createDocument(getContentResolver(), parent, "application/octet-stream", fileName);
+                    os = getContentResolver().openOutputStream(f);
+                    if (os != null) where = folderName(t);
+                  } catch (Exception e) { os = null; }
+                  final boolean fallback = tree != null && os == null;
+                  final String saved = where;
+                  if (os == null && Build.VERSION.SDK_INT >= 29) {
+                    ContentValues v = new ContentValues();
+                    v.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    v.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                    v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                    os = getContentResolver().openOutputStream(u);
+                  } else if (os == null) {
+                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    dir.mkdirs();
+                    os = new FileOutputStream(new File(dir, fileName));
+                  }
+                  os.write(data);
+                  os.close();
+                  // Pesan ditampilkan oleh toast bawaan aplikasi (halaman), bukan toast Android
+                  String msg = (MusicService.en ? "Saved to folder " : "Tersimpan di folder ") + saved + ": " + name;
+                  if (fallback) msg = (MusicService.en ? "Chosen folder unavailable. " : "Folder pilihan tidak bisa dipakai. ") + msg;
+                  return "ok:" + msg;
+                } catch (Exception e) {
+                  return "" + e.getMessage();
+                }
+              }
+            }
+
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              // refresh rate ikut pengaturan HP (lihat MusicService.applyHz)
+              try {
+                android.view.WindowManager.LayoutParams hzp = getWindow().getAttributes();
+                MusicService.applyHz(this, hzp);
+                getWindow().setAttributes(hzp);
+                MusicService.pinViewHz(getWindow().getDecorView());
+              } catch (Throwable t) {}
+              try {
+                getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+                // Landscape: halaman digambar sampai ke area poni kamera & di belakang tombol navigasi,
+                // supaya tidak ada strip kosong/hitam di kiri-kanan layar. Jarak aman diatur di halaman (CSS).
+                getWindow().setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+                if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
+                if (Build.VERSION.SDK_INT >= 28) {
+                  android.view.WindowManager.LayoutParams cp = getWindow().getAttributes();
+                  cp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30 ? 3 /* ALWAYS */ : 1 /* SHORT_EDGES */;
+                  getWindow().setAttributes(cp);
+                }
+              WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+              ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content), new androidx.core.view.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsetsCompat onApplyWindowInsets(View v, WindowInsetsCompat insets) {
+                  androidx.core.graphics.Insets st = insets.getInsets(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.displayCutout());
+                  androidx.core.graphics.Insets bt = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.ime() | WindowInsetsCompat.Type.displayCutout());
+                  // kiri/kanan tidak lagi diberi padding native (itu yang membuat strip); dikirim ke halaman sebagai jarak aman
+                  // bawah: hanya keyboard yang memotong tampilan; di belakang tombol navigasi halaman tetap digambar
+                  int imeB = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+                  v.setPadding(0, 0, 0, imeB);
+                  float dn = getResources().getDisplayMetrics().density;
+                  botDp = imeB > 0 ? 0 : Math.round(bt.bottom / dn);
+                  leftDp = Math.round(bt.left / dn);
+                  rightDp = Math.round(bt.right / dn);
+                  topDp = Math.round(st.top / getResources().getDisplayMetrics().density);
+                  pushTop();
+                  navFillH = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
+                  applyNavFill();
+                  return WindowInsetsCompat.CONSUMED;
+                }
+              });
+                WindowInsetsControllerCompat sb = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                sb.setAppearanceLightStatusBars(false);
+              } catch (Throwable t) {}
+              // Latar jendela & WebView tembus pandang supaya wallpaper terlihat (efek glass)
+              // Format jendela dikunci TRANSLUCENT + flag wallpaper dipasang lewat kode (tidak hanya lewat tema):
+              // tanpa ini Android menurunkan format jendela jadi OPAQUE tiap latar jendela dibuat pekat (onResume/onPause),
+              // lalu bagian yang transparan digambar HITAM, bukan wallpaper (mode Transparan tampak gelap saja).
+              try {
+                getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER);
+                getWindow().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
+              } catch (Throwable t) {}
+              try {
+                getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+                getBridge().getWebView().setBackgroundColor(android.graphics.Color.TRANSPARENT);
+              } catch (Throwable t) {}
+              getBridge().getWebView().addJavascriptInterface(new Saver(), "AndroidSave");
+              // Skala animasi sistem berubah (mati / 0.5x / 1x ...): kabari halaman seketika
+              try {
+                animObs = new android.database.ContentObserver(uiH) {
+                  @Override public void onChange(boolean selfChange) { pushAnim(); }
+                };
+                getContentResolver().registerContentObserver(
+                    android.provider.Settings.Global.getUriFor(android.provider.Settings.Global.ANIMATOR_DURATION_SCALE), false, animObs);
+              } catch (Throwable t) {}
+              current = this;
+              np = new NativePlayer(this, code -> {
+                runOnUiThread(() -> {
+                  try {
+                    android.webkit.WebView w = getBridge().getWebView();
+                    if (w != null) w.evaluateJavascript(code, null);
+                  } catch (Throwable t) {}
+                });
+              });
+              uiH.postDelayed(MainActivity::drainMusicCommands, 250);
+              getBridge().getWebView().addJavascriptInterface(new Music(), "AndroidMusic");
+              try { getBridge().getWebView().getSettings().setMediaPlaybackRequiresUserGesture(false); } catch (Throwable t) {}
+              // Ukuran font sistem (MIUI/HyperOS/One UI punya pengaturan font besar) jangan merusak tata letak aplikasi
+              try { getBridge().getWebView().getSettings().setTextZoom(100); } catch (Throwable t) {}
+              uiH.postDelayed(new Runnable() { public void run() { askNotifPerm(); } }, 1200);
+              // Matikan efek tarik/mantul di ujung scroll (Android 12+ meregangkan seluruh tampilan,
+              // termasuk menu bawah yang tetap).
+              try { getBridge().getWebView().setOverScrollMode(android.view.View.OVER_SCROLL_NEVER); } catch (Throwable t) {}
+              // Tanpa ini, Android menurunkan prioritas WebView saat aplikasi di latar belakang:
+              // pergantian lagu & tombol popup jadi macet. Prioritas tinggi menjaga JS tetap jalan.
+              try { getBridge().getWebView().setRendererPriorityPolicy(android.webkit.WebView.RENDERER_PRIORITY_IMPORTANT, false); } catch (Throwable t) {}
+              try {
+                getBridge().getWebView().setWebViewClient(new ImgCacheClient(getBridge(), new File(getFilesDir(), "img_cache")));
+              } catch (Throwable t) {}
+              getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                // Back prediktif (Android 14+): halaman menganimasikan lapisan teratas mengikuti jari
+                private void js(String code) {
+                  try { getBridge().getWebView().evaluateJavascript(code, null); } catch (Throwable t) {}
+                }
+                @Override
+                public void handleOnBackStarted(BackEventCompat e) {
+                  js("window.__bkS&&window.__bkS(" + e.getSwipeEdge() + ")");
+                }
+                @Override
+                public void handleOnBackProgressed(BackEventCompat e) {
+                  js("window.__bkP&&window.__bkP(" + e.getProgress() + "," + e.getSwipeEdge() + ")");
+                }
+                @Override
+                public void handleOnBackCancelled() {
+                  js("window.__bkC&&window.__bkC()");
+                }
+                @Override
+                public void handleOnBackPressed() {
+                  try {
+                    getBridge().getWebView().evaluateJavascript(
+                      "(function(){try{window.__bkE&&window.__bkE();return window.__onBack?(window.__onBack()?'handled':'exit'):'none'}catch(e){return 'none'}})()",
+                      value -> {
+                        if ("\"handled\"".equals(value)) return;
+                        nativeConfirm();
+                      });
+                  } catch (Exception e) {
+                    nativeConfirm();
+                  }
+                }
+              });
+            }
+          }
+          JAVA
+      - name: Piringan musik lebih mudah ditekan (tepi layar tidak dicuri gestur kembali, geser tidak sengaja dikurangi)
+        run: |
+          python3 - <<'PY'
+          p = "MusicService.java"
+          s = open(p, encoding="utf-8").read()
+          a1 = "      wm.addView(v, p);\n      bubble = v;\n"
+          assert s.count(a1) == 1, "addView piringan tidak ditemukan"
+          s = s.replace(a1, a1 + "      keepBubbleOutOfBackGesture(v);\n", 1)
+          a2 = "Math.hypot(dx, dy) > 8 * dp"
+          assert s.count(a2) == 1, "ambang geser tidak ditemukan"
+          s = s.replace(a2, "Math.hypot(dx, dy) > 18 * dp", 1)
+          a3 = "  // Lepas geseran: piringan meluncur & menempel ke sisi kiri/kanan terdekat\n"
+          assert s.count(a3) == 1, "snapBubble tidak ditemukan"
+          helper = '''// Piringan menempel di tepi layar, padahal tepi layar dipakai gestur "kembali" sistem: ketukan / geseran sering
+            // dibatalkan sistem. Minta sistem tidak memakai area piringan untuk gestur (Android 10+).
+            private void keepBubbleOutOfBackGesture(final View v) {
+              if (Build.VERSION.SDK_INT < 29) return;
+              try {
+                final Runnable set = new Runnable() {
+                  public void run() {
+                    try {
+                      int w = v.getWidth(), h = v.getHeight();
+                      if (w <= 0 || h <= 0) return;
+                      v.setSystemGestureExclusionRects(java.util.Collections.singletonList(new android.graphics.Rect(0, 0, w, h)));
+                    } catch (Throwable t) {}
+                  }
+                };
+                v.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                  public void onLayoutChange(View x, int l, int t, int r, int b, int ol, int ot, int or, int ob) { set.run(); }
+                });
+                v.post(set);
+              } catch (Throwable t) {}
+            }
+          '''
+          s = s.replace(a3, helper + a3, 1)
+          open(p, "w", encoding="utf-8").write(s)
+          PY
+      - name: Pasang layanan musik latar belakang
+        run: |
+          cp MusicService.java NativePlayer.java android/app/src/main/java/com/x/keeyx/
+          python3 - <<'PY'
+          p = "android/app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          perms = ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "SYSTEM_ALERT_WINDOW", "MODIFY_AUDIO_SETTINGS", "BLUETOOTH", "BLUETOOTH_CONNECT", "POST_NOTIFICATIONS", "VIBRATE"]
+          add = "".join('    <uses-permission android:name="android.permission.%s" />\n' % x for x in perms)
+          svc = '        <service android:name=".MusicService" android:exported="false" android:foregroundServiceType="mediaPlayback" />\n'
+          svc += ('        <activity android:name=".MusicService$PickActivity" android:exported="false" android:taskAffinity=""'
+                  ' android:excludeFromRecents="true" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"'
+                  ' android:theme="@android:style/Theme.Translucent.NoTitleBar" />\n')
+          assert "</application>" in s and "</manifest>" in s
+          s = s.replace("</application>", svc + "    </application>", 1)
+          # Android 11+: aplikasi harus mendeklarasikan paket yang boleh dicari agar 73eFootball bisa dibuka
+          add += '    <queries>\n        <package android:name="com.efootball73.revival.app" />\n    </queries>\n'
+          s = s.replace("</manifest>", add + "</manifest>", 1)
+          open(p, "w").write(s)
+          PY
+      - name: Pasang tombol volume melayang (warna ikut tema / pilih sendiri)
+        run: python3 patch-volume.py
+      - name: Pengaturan jadi popup realistis di tengah layar (kaca, bayangan berlapis, animasi buka-tutup)
+        run: |
+          python3 - <<'PY'
+          p = "www/index.html"
+          s = open(p, encoding="utf-8").read()
+          tag = '<style id="setPopup">html body #setPanel{position:fixed!important;left:50%!important;top:50%!important;right:auto!important;bottom:auto!important;width:min(420px,calc(100vw - 32px))!important;max-height:calc(100vh - var(--sat,0px) - 48px)!important;overflow-y:auto!important;overflow-x:hidden!important;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:none;z-index:10050!important;border-radius:24px!important;padding:18px!important;background:linear-gradient(155deg,rgba(255,255,255,.12) 0%,rgba(255,255,255,.03) 38%,rgba(255,255,255,0) 60%),color-mix(in srgb,var(--card-o,var(--card,#18233b)) 90%,transparent)!important;-webkit-backdrop-filter:blur(16px)!important;backdrop-filter:blur(16px)!important;border:1px solid rgba(255,255,255,.14)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.30),inset 0 -1px 0 rgba(0,0,0,.25),0 2px 6px rgba(0,0,0,.35),0 12px 28px rgba(0,0,0,.40),0 30px 80px rgba(0,0,0,.50)!important;transform:translate(-50%,-50%) scale(1);opacity:1;visibility:visible;transition:transform calc(.38s*var(--as,1)) cubic-bezier(.34,1.45,.64,1),opacity calc(.22s*var(--as,1)) ease}html body #setPanel::-webkit-scrollbar{display:none}html body #setPanel:not([hidden]){animation:setIn calc(.38s*var(--as,1)) cubic-bezier(.34,1.45,.64,1) backwards}@keyframes setIn{from{opacity:0;transform:translate(-50%,-47%) scale(.92)}to{opacity:1;transform:translate(-50%,-50%) scale(1)}}html body #setPanel[hidden]{display:none!important}html body #setPanel[hidden].closing{display:block!important;visibility:hidden;opacity:0;pointer-events:none;transform:translate(-50%,-47%) scale(.92);transition:transform calc(.26s*var(--as,1)) cubic-bezier(.4,0,1,1),opacity calc(.2s*var(--as,1)) ease,visibility 0s calc(.26s*var(--as,1))}#setBack{display:none;position:fixed;inset:0;z-index:10040;background:radial-gradient(120% 90% at 50% 45%,rgba(0,0,0,.42),rgba(0,0,0,.72));opacity:0;transition:opacity calc(.28s*var(--as,1)) ease}#setBack.on{opacity:1}</style>'
+          js = r'''(function(){
+            function init(){
+              var P=document.getElementById('setPanel');if(!P)return;
+              var B=document.createElement('div');B.id='setBack';document.body.appendChild(B);
+              var was=!P.hidden,t=0;
+              function sync(){
+                var open=!P.hidden;if(open===was)return;was=open;clearTimeout(t);
+                if(open){P.classList.remove('closing');P.scrollTop=0;B.style.display='block';void B.offsetWidth;B.classList.add('on')}
+                else{P.classList.add('closing');B.classList.remove('on');t=setTimeout(function(){P.classList.remove('closing');B.style.display='none'},340)}
+              }
+              try{new MutationObserver(sync).observe(P,{attributes:true,attributeFilter:['hidden']})}catch(e){}
+              B.addEventListener('click',function(){P.hidden=true});
+              sync();
+            }
+            if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);else init();
+          })();'''
+          tag += '<script id="setPopupJs">' + js + '</script>'
+          i = s.rfind('</body>')
+          s = (s[:i] + tag + s[i:]) if i >= 0 else (s + tag)
+          open(p, "w", encoding="utf-8").write(s)
+          assert 'id="setPopup"' in s
+          PY
+      - name: Kompatibilitas HP (tanpa restart saat ukuran font / tampilan berubah, GPU aktif)
+        run: |
+          python3 - <<'PY'
+          import re
+          p = "android/app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          m = re.search(r'android:configChanges="([^"]*)"', s)
+          assert m, "configChanges tidak ditemukan"
+          have = set(m.group(1).split("|"))
+          for x in ("orientation", "keyboardHidden", "keyboard", "screenSize", "smallestScreenSize", "screenLayout", "uiMode",
+                    "density", "fontScale", "layoutDirection", "navigation", "colorMode", "locale"):
+              have.add(x)
+          s = s[:m.start()] + 'android:configChanges="' + "|".join(sorted(have)) + '"' + s[m.end():]
+          if "android:hardwareAccelerated" not in s:
+              s = s.replace("<application", '<application android:hardwareAccelerated="true"', 1)
+          # Back prediktif Android 14+ (pratinjau gestur back)
+          if "enableOnBackInvokedCallback" not in s:
+              s = s.replace("<application", '<application android:enableOnBackInvokedCallback="true"', 1)
+          open(p, "w").write(s)
+          PY
+          grep -n "configChanges\|hardwareAccelerated\|enableOnBackInvokedCallback" android/app/src/main/AndroidManifest.xml
+      - name: Tema transparan (wallpaper tembus, efek glass)
+        run: |
+          python3 - <<'PY'
+          import re
+          p = "android/app/src/main/res/values/styles.xml"
+          s = open(p).read()
+          items = (
+              '        <item name="android:windowShowWallpaper">true</item>\n'
+              '        <item name="android:windowBackground">@android:color/transparent</item>\n'
+              '        <item name="android:colorBackgroundCacheHint">@null</item>\n'
+              '        <item name="android:forceDarkAllowed">false</item>\n'
+          )
+          m = re.search(r'<style name="AppTheme\.NoActionBar"[^>]*>', s)
+          assert m, "AppTheme.NoActionBar tidak ditemukan di styles.xml"
+          s = s[:m.end()] + "\n" + items + s[m.end():]
+          open(p, "w").write(s)
+          # Activity langsung memakai tema transparan (bukan tema splash)
+          p = "android/app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          assert "@style/AppTheme.NoActionBarLaunch" in s, "tema launch tidak ditemukan di manifest"
+          s = s.replace("@style/AppTheme.NoActionBarLaunch", "@style/AppTheme.NoActionBar")
+          open(p, "w").write(s)
+          PY
+          grep -n -B1 -A6 'AppTheme.NoActionBar"' android/app/src/main/res/values/styles.xml
+      - run: npm install --no-save @capacitor/assets
+      - run: npx capacitor-assets generate --android
+      - run: npx cap sync android
+      - name: Pakai keystore tetap (supaya APK bisa menimpa versi lama)
+        run: |
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+      - name: Paksa build.gradle pakai debug.keystore dari repo
+        run: |
+          python3 - <<'PY'
+          p = "android/app/build.gradle"
+          s = open(p).read()
+          blk = (
+              "    signingConfigs {\n"
+              "        debug {\n"
+              "            storeFile file(\"$rootDir/../debug.keystore\")\n"
+              "            storeType \"pkcs12\"\n"
+              "            storePassword \"android\"\n"
+              "            keyAlias \"androiddebugkey\"\n"
+              "            keyPassword \"android\"\n"
+              "        }\n"
+              "    }\n"
+          )
+          assert "    buildTypes {" in s, "buildTypes tidak ditemukan"
+          s = s.replace("    buildTypes {", blk + "    buildTypes {", 1)
+          open(p, "w").write(s)
+          PY
+          grep -n -A8 "signingConfigs" android/app/build.gradle
+      - name: Siapkan build release (lebih cepat daripada debug, tanda tangan tetap sama)
+        run: |
+          python3 - <<'PY'
+          p = "android/app/build.gradle"
+          s = open(p).read()
+          assert "        release {" in s, "blok release tidak ditemukan"
+          s = s.replace("        release {", "        release {\n            signingConfig signingConfigs.debug", 1)
+          assert "android {" in s
+          s = s.replace("android {", "android {\n    lint { checkReleaseBuilds false }", 1)
+          open(p, "w").write(s)
+          PY
       - name: Set versionCode dan versionName
         run: |
-          F=app/build.gradle
+          F=android/app/build.gradle
+          # detik (bukan menit) supaya selalu LEBIH BESAR dari versi lama yang sudah terpasang
           VCODE=$(date +%s)
-          sed -i -E "s/versionCode [0-9]+/versionCode $VCODE/" $F
-          sed -i -E "s/versionName '[^']*'/versionName '$APP_VERSION'/" $F
+          sed -i "s/versionCode [0-9]*/versionCode $VCODE/" $F
+          sed -i "s/versionName \"[^\"]*\"/versionName \"$APP_VERSION\"/" $F
           grep -n -E "versionCode|versionName" $F
-      - name: Pakai keystore tetap kalau ada (supaya APK bisa menimpa versi lama)
+      - name: Build release APK
+        run: cd android && chmod +x gradlew && ./gradlew assembleRelease
+      - name: Pastikan tanda tangan APK sama dengan debug.keystore
         run: |
-          if [ -f debug.keystore ]; then
-            mkdir -p ~/.android
-            cp debug.keystore ~/.android/debug.keystore
-            echo "Pakai debug.keystore dari proyek"
-          else
-            echo "debug.keystore tidak ada, pakai keystore otomatis"
-          fi
-      - name: Build APK
-        run: gradle --no-daemon assembleDebug
+          APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | tail -1)
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          GOT=$($APKSIGNER verify --print-certs $APK | grep -i "SHA-256 digest" | head -1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+          WANT=$(keytool -list -v -keystore debug.keystore -storepass android | grep "SHA256:" | head -1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+          echo "SHA-256 APK      : $GOT"
+          echo "SHA-256 keystore : $WANT"
+          if [ -z "$GOT" ] || [ "$GOT" != "$WANT" ]; then echo "TANDA TANGAN TIDAK SAMA - build dibatalkan"; exit 1; fi
+          echo "OK: APK ditandatangani dengan debug.keystore"
       - uses: actions/upload-artifact@v4
         with:
-          name: KeeyX-Native-apk-v${{ env.APP_VERSION }}
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+          name: KeeyX-Editor-apk-v${{ env.APP_VERSION }}
+          path: android/app/build/outputs/apk/release/app-release.apk
